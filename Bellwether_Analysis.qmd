@@ -1,0 +1,337 @@
+---
+title: "Untitled"
+format: html
+---
+
+```{python}
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+# ============================================================================
+# STEP 1: Load and prepare data
+# ============================================================================
+print("Loading data...")
+data = pd.read_csv("data/IMDB Movies/IMDB_Binary_Class.csv")
+X_text = data["text_clean"]
+y = data["label"]
+
+# Recreate the same 80/20 split
+X_train_text, X_test_text, y_train, y_test = train_test_split(
+    X_text, y, test_size=0.2, stratify=y, random_state=42
+)
+
+X_train_text = X_train_text.tolist()
+X_test_text = X_test_text.tolist()
+y_train = y_train.tolist()
+y_test = y_test.tolist()
+
+print(f"✓ Data loaded: {len(X_train_text)} train, {len(X_test_text)} test")
+```
+
+```{python}
+# ============================================================================
+# STEP 2: Fit vectorizer on training data
+# ============================================================================
+print("\nFitting TF-IDF vectorizer...")
+vectorizer = TfidfVectorizer(max_features=10000, min_df=2, max_df=0.95)
+vectorizer.fit(X_train_text)
+feature_names = vectorizer.get_feature_names_out()
+
+print(f"✓ Vectorizer fitted with {len(feature_names)} features")
+print(f"  Sample features: {list(feature_names[:10])}")
+
+
+```
+
+```{python}
+# Check if cache directory exists
+import os
+if os.path.exists("shap_cache"):
+    print("Cache directory found")
+    print(os.listdir("shap_cache"))
+else:
+    print("Cache directory NOT found - run Final_Results.qmd first")
+```
+
+```{python}
+# Debug: inspect what's in the .npz file
+cache = np.load("shap_cache/shap_values_tf-idf_logistic_regression_kernelshap.npz")
+print("Keys in cache:", list(cache.keys()))
+# Should show: ['values', 'base_values', 'data']
+
+```
+
+
+```{python}
+# ============================================================================
+# STEP 3: Load cached SHAP values
+# ============================================================================
+def load_shap_from_cache(npz_path, model_name):
+    """
+    Load SHAP values from .npz cache file.
+    Handles the actual cache format: ['shap_values_pos', 'feature_names', 'cache_key']
+    """
+    try:
+        cache = np.load(npz_path, allow_pickle=True)
+        
+        print(f"\n✓ {model_name}")
+        print(f"  Cache keys: {list(cache.keys())}")
+        
+        # Extract the correct keys from YOUR cache format
+        shap_values = cache['shap_values_pos']  # NOT 'values'
+        feature_names_cached = cache['feature_names']  # Already in cache!
+        
+        print(f"  SHAP shape: {shap_values.shape}")
+        print(f"  Features in cache: {len(feature_names_cached)}")
+        
+        # Convert to DataFrame
+        records = []
+        n_reviews, n_features = shap_values.shape
+        
+        for review_idx in range(n_reviews):
+            for feature_idx in range(n_features):
+                shap_val = shap_values[review_idx, feature_idx]
+                
+                # Include all values (not just non-zero, since this is already sparse)
+                if shap_val != 0:
+                    records.append({
+                        "review_idx": review_idx,
+                        "feature_idx": feature_idx,
+                        "feature_name": feature_names_cached[feature_idx],
+                        "shap_value": float(shap_val),
+                    })
+        
+        df = pd.DataFrame(records)
+        print(f"  Non-zero entries: {len(df)}")
+        return df
+    
+    except Exception as e:
+        print(f"✗ ERROR loading {npz_path}: {e}")
+        return None
+```
+
+```{python}
+# Load all three models
+shap_lr_df = load_shap_from_cache(
+    "shap_cache/shap_values_tf-idf_logistic_regression_kernelshap.npz",
+    "TF-IDF + LogisticRegression"
+)
+
+shap_nb_df = load_shap_from_cache(
+    "shap_cache/shap_values_tf-idf_naive_bayes_kernelshap.npz",
+    "TF-IDF + NaiveBayes"
+)
+
+shap_rf_df = load_shap_from_cache(
+    "shap_cache/shap_values_tf-idf_random_forest_treeshap.npz",
+    "TF-IDF + RandomForest"
+)
+
+if all([shap_lr_df is not None, shap_nb_df is not None, shap_rf_df is not None]):
+    print("\n✓ All SHAP values loaded successfully")
+else:
+    print("\n✗ ERROR: Some files failed to load")
+    exit()
+```
+
+```{python}
+# ============================================================================
+# INSPECT DATA
+# ============================================================================
+print("\n" + "="*70)
+print("STEP 4: Sample Data")
+print("="*70)
+
+print("\nLogisticRegression (first 10 rows):")
+print(shap_lr_df.head(10))
+
+print("\nNaiveBayes (first 10 rows):")
+print(shap_nb_df.head(10))
+
+print("\nRandomForest (first 10 rows):")
+print(shap_rf_df.head(10))
+
+```
+
+```{python}
+# ============================================================================
+# SUMMARY STATISTICS
+# ============================================================================
+print("\n" + "="*70)
+print("STEP 5: Summary Statistics")
+print("="*70)
+
+for name, df in [("LogisticRegression", shap_lr_df), 
+                  ("NaiveBayes", shap_nb_df), 
+                  ("RandomForest", shap_rf_df)]:
+    print(f"\n{name}:")
+    print(f"  Total entries: {len(df)}")
+    print(f"  Unique reviews: {df['review_idx'].nunique()}")
+    print(f"  Mean |SHAP|: {df['shap_value'].abs().mean():.6f}")
+    print(f"  Max |SHAP|: {df['shap_value'].abs().max():.6f}")
+    
+    top_features = (
+        df.groupby("feature_name")["shap_value"]
+        .apply(lambda x: x.abs().mean())
+        .nlargest(5)
+    )
+    print(f"  Top 5 features:")
+    for feat, val in top_features.items():
+        print(f"    - {feat}: {val:.6f}")
+
+print("\n" + "="*70)
+print("✓ READY FOR RQ2 ANALYSIS")
+print("="*70)
+
+```
+
+```{python}
+def compute_alignment_from_shap_df(shap_df, predictions_df, model_name):
+    """Compute alignment score per review."""
+    merged = shap_df.merge(
+        predictions_df[["review_idx", "predicted", "probability"]], 
+        on="review_idx"
+    )
+    
+    merged["aligned"] = (
+        ((merged["predicted"] == 1) & (merged["shap_value"] > 0)) |
+        ((merged["predicted"] == 0) & (merged["shap_value"] < 0))
+    ).astype(int)
+    
+    alignment = (
+        merged
+        .groupby("review_idx")
+        .agg({
+            "aligned": "mean",
+            "probability": "first",
+            "predicted": "first",
+        })
+        .rename(columns={"aligned": "alignment_score"})
+    )
+    
+    alignment["model"] = model_name
+    return alignment
+
+# Load predictions
+predictions = pd.read_csv("test_results_binary.csv")
+predictions["review_idx"] = range(len(predictions))
+
+# Compute alignment for each model
+alignment_lr = compute_alignment_from_shap_df(shap_lr_df, predictions, "LogisticRegression")
+alignment_nb = compute_alignment_from_shap_df(shap_nb_df, predictions, "NaiveBayes")
+alignment_rf = compute_alignment_from_shap_df(shap_rf_df, predictions, "RandomForest")
+
+print("Alignment scores computed!")
+print(f"LogisticRegression mean alignment: {alignment_lr['alignment_score'].mean():.4f}")
+print(f"NaiveBayes mean alignment: {alignment_nb['alignment_score'].mean():.4f}")
+print(f"RandomForest mean alignment: {alignment_rf['alignment_score'].mean():.4f}")
+```
+
+```{python}
+import matplotlib.pyplot as plt
+
+# Plot alignment distribution for each model
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+
+for ax, (name, alignment) in zip(
+    axes, 
+    [("LogisticRegression", alignment_lr),
+     ("NaiveBayes", alignment_nb),
+     ("RandomForest", alignment_rf)]
+):
+    ax.hist(alignment["alignment_score"], bins=30, edgecolor="black", alpha=0.7)
+    ax.axvline(alignment["alignment_score"].mean(), color="red", linestyle="--", linewidth=2, label=f"Mean: {alignment['alignment_score'].mean():.3f}")
+    ax.set_xlabel("Alignment Score")
+    ax.set_ylabel("Number of Reviews")
+    ax.set_title(f"{name}")
+    ax.legend()
+    ax.set_xlim(0, 1)
+
+plt.tight_layout()
+plt.show()
+
+# Print statistics
+for name, alignment in [("LogisticRegression", alignment_lr),
+                        ("NaiveBayes", alignment_nb),
+                        ("RandomForest", alignment_rf)]:
+    print(f"\n{name}:")
+    print(f"  Mean alignment: {alignment['alignment_score'].mean():.4f}")
+    print(f"  Median alignment: {alignment['alignment_score'].median():.4f}")
+    print(f"  Std dev: {alignment['alignment_score'].std():.4f}")
+    print(f"  Min: {alignment['alignment_score'].min():.4f}")
+    print(f"  Max: {alignment['alignment_score'].max():.4f}")
+    
+    # How many reviews have high alignment?
+    high_align = (alignment["alignment_score"] >= 0.8).sum()
+    print(f"  Reviews with alignment >= 0.8: {high_align} ({100*high_align/len(alignment):.1f}%)")
+```
+    
+        
+```{python}
+# Select top 20% by alignment
+bellwether_pct = 0.20
+n_bellwether = int(len(alignment_lr) * bellwether_pct)
+bellwether_idx = alignment_lr.nlargest(n_bellwether, "alignment_score").index.tolist()
+
+print(f"Bellwether subset: {len(bellwether_idx)} reviews")
+print(f"Mean alignment in bellwether: {alignment_lr.loc[bellwether_idx, 'alignment_score'].mean():.4f}")
+print(f"Mean alignment in full set: {alignment_lr['alignment_score'].mean():.4f}")
+```
+
+```{python}
+# ============================================================================
+# SELECT BELLWETHER SUBSET
+# ============================================================================
+print("\n" + "="*70)
+print("Selecting bellwether subset...")
+print("="*70)
+
+bellwether_pct = 0.20
+n_bellwether = int(len(alignment_lr) * bellwether_pct)
+
+# Get indices of top 20% by alignment
+bellwether_idx = alignment_lr.nlargest(n_bellwether, "alignment_score").index.tolist()
+bellwether_idx_array = np.array(bellwether_idx)  # ✓ Convert to numpy array
+
+print(f"Bellwether subset: {len(bellwether_idx)} reviews")
+print(f"Mean alignment in bellwether: {alignment_lr.loc[bellwether_idx, 'alignment_score'].mean():.4f}")
+print(f"Mean alignment in full set: {alignment_lr['alignment_score'].mean():.4f}")
+
+```
+
+```{python}
+# ============================================================================
+# EXTRACT BELLWETHER DATA (THE FIX)
+# ============================================================================
+print("\n" + "="*70)
+print("Extracting bellwether training data...")
+print("="*70)
+
+# ✓ Use .tocsr() to enable fancy indexing on sparse matrix
+X_train_bellwether = X_train_vec.tocsr()[bellwether_idx_array]
+y_train_bellwether = y_train[bellwether_idx_array]
+
+print(f"✓ X_train_bellwether: {X_train_bellwether.shape}")
+print(f"✓ y_train_bellwether: {y_train_bellwether.shape}")
+```
+
+
+```{python}
+# Retrain on bellwether
+model_bellwether = LogisticRegression(max_iter=1000)
+X_train_vec = vectorizer.transform(X_train_text)
+model_bellwether.fit(X_train_vec[bellwether_idx], y_train[bellwether_idx])
+```
+
+
+# Evaluate
+X_test_vec = vectorizer.transform(X_test_text)
+acc_bellwether = model_bellwether.score(X_test_vec, y_test)
+acc_baseline = 0.8926  # From your cross-validation
+
+print(f"\nBaseline accuracy (full train): {acc_baseline:.4f}")
+print(f"Bellwether accuracy: {acc_bellwether:.4f}")
+print(f"Improvement: {acc_bellwether - acc_baseline:+.4f}")
+```
